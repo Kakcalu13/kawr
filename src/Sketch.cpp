@@ -3,17 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
-
-static double strokeDiagonal(const std::vector<Vec3>& pts) {
-    if (pts.empty()) return 0;
-    Vec3 lo = pts[0], hi = pts[0];
-    for (const Vec3& p : pts) {
-        lo.x = std::min(lo.x, p.x); lo.z = std::min(lo.z, p.z);
-        hi.x = std::max(hi.x, p.x); hi.z = std::max(hi.z, p.z);
-    }
-    return (hi - lo).length();
-}
 
 // Signed-area magnitude of the polygon projected onto the ground (shoelace).
 static double polygonAreaXZ(const std::vector<Vec3>& pts) {
@@ -44,6 +35,7 @@ bool Sketch::nearestShapeBoundary(const Vec3& p, double tol, BoundaryHit& out) c
     double best = tol;
     bool found = false;
     for (size_t si = 0; si < m_shapes.size(); ++si) {
+        if (!(m_shapes[si].plane == m_plane)) continue;
         const std::vector<Vec3>& loop = m_shapes[si].loop;
         for (size_t e = 0; e + 1 < loop.size(); ++e) {
             Vec3 a = loop[e], b = loop[e + 1];
@@ -115,9 +107,24 @@ void Sketch::appendSharedArc(const BoundaryHit& from, const BoundaryHit& to) {
 
 Vec3 Sketch::snapPoint(const Vec3& groundP, bool* welded) const {
     Vec3 p = m_snap ? snapToGrid(groundP) : groundP;
-    BoundaryHit h;
-    bool w = nearestShapeBoundary(p, m_gridStep, h);  // live weld radius
-    if (w) p = h.point;
+    // The live weld magnet only applies OUTSIDE existing shapes — it
+    // exists to attach new panels edge-to-edge. Inside a shape you are
+    // cutting a hole, and the magnet would drag the stroke onto the
+    // outline ("it won't let me draw in the shape").
+    bool inside = false;
+    for (const Shape& sh : m_shapes) {
+        if (!(sh.plane == m_plane)) continue;
+        if (pointInPolyXZ(sh.loop, p.x, p.z)) {
+            inside = true;
+            break;
+        }
+    }
+    bool w = false;
+    if (!inside) {
+        BoundaryHit h;
+        w = nearestShapeBoundary(p, m_gridStep, h);  // live weld radius
+        if (w) p = h.point;
+    }
     if (welded) *welded = w;
     return p;
 }
@@ -133,6 +140,7 @@ void Sketch::startStroke() {
     m_drawing = true;
     m_current.pts.clear();
     m_current.closed = false;
+    m_current.plane = m_plane;
 }
 
 void Sketch::addSample(const Vec3& groundPt) {
@@ -154,14 +162,36 @@ bool Sketch::endStroke() {
         return false;
     }
 
+    // A stroke drawn ENTIRELY inside one same-plane shape is a hole
+    // candidate: skip endpoint welding — the generous weld radius would
+    // otherwise yank the ends onto the host's boundary and turn a small
+    // circle into a welded stalk instead of a cutout.
+    int holeHost = -1;
+    for (size_t k = 0; k < m_shapes.size() && holeHost < 0; ++k) {
+        if (!(m_shapes[k].plane == m_plane)) continue;
+        bool inside = true;
+        for (const Vec3& p : m_current.pts) {
+            if (!pointInPolyXZ(m_shapes[k].loop, p.x, p.z)) {
+                inside = false;
+                break;
+            }
+        }
+        if (inside) holeHost = int(k);
+    }
+
     // Weld the endpoints onto a nearby existing shape's edge (generous radius on
     // release) so a new loop can attach to shared geometry.
-    double weldTol = m_gridStep * 2.5;
     BoundaryHit hStart, hEnd;
-    bool startWeld = nearestShapeBoundary(m_current.pts.front(), weldTol, hStart);
-    bool endWeld = nearestShapeBoundary(m_current.pts.back(), weldTol, hEnd);
-    if (startWeld) m_current.pts.front() = hStart.point;
-    if (endWeld) m_current.pts.back() = hEnd.point;
+    bool startWeld = false, endWeld = false;
+    if (holeHost < 0) {
+        double weldTol = m_gridStep * 2.5;
+        startWeld =
+            nearestShapeBoundary(m_current.pts.front(), weldTol, hStart);
+        endWeld =
+            nearestShapeBoundary(m_current.pts.back(), weldTol, hEnd);
+        if (startWeld) m_current.pts.front() = hStart.point;
+        if (endWeld) m_current.pts.back() = hEnd.point;
+    }
 
     // Both ends welded onto existing geometry closes the loop:
     //  - same shape  -> trace that shape's boundary between them (shared edge)
@@ -170,32 +200,43 @@ bool Sketch::endStroke() {
     if (weldClosed && hStart.shape == hEnd.shape)
         appendSharedArc(hEnd, hStart);
 
-    double diag = strokeDiagonal(m_current.pts);
-    double gap = (m_current.pts.back() - m_current.pts.front()).length();
     double area = polygonAreaXZ(m_current.pts);
 
-    // A loop closes if it returns to its own start or welded onto existing
-    // geometry at both ends; either way it must enclose real area.
-    double closeThreshold =
-        m_snap ? m_gridStep * 0.75 : std::max(0.4, diag * 0.16);
+    // Any stroke that encloses real area closes into a shape on release
+    // (the last→first chord is the closing edge — a U becomes a panel).
+    // Requiring a return-to-start or a weld left orphan strokes on fresh
+    // planes with nothing to weld to. Hole candidates close more
+    // forgivingly — cutouts are small.
     double minArea =
         m_snap ? std::max(0.02, m_gridStep * m_gridStep * 0.4) : 0.15;
+    if (holeHost >= 0) {
+        minArea = std::max(0.02, minArea * 0.1);
+    }
+    bool closed = area > minArea;
 
-    bool selfClosed = gap < closeThreshold;
-    bool closed = (selfClosed || weldClosed) && area > minArea;
-
+    pushUndo();   // every path below commits something
     bool formed = false;
     if (closed) {
         Stroke s = m_current;
         if ((s.pts.back() - s.pts.front()).length() > 1e-6)
             s.pts.push_back(s.pts.front());
 
-        Shape sh;
-        sh.loop = s.pts;
-        sh.offset = Vec3(0.0, -m_thickness, 0.0);
-        sh.buildMesh(m_meshDiv);  // fill the interior with a connected lattice
-        m_shapes.push_back(sh);
-        formed = true;
+        // A loop fully inside one existing shape cuts a HOLE in it
+        // (neckline, head hole) instead of forming a new panel.
+        if (holeHost >= 0) {
+            m_shapes[size_t(holeHost)].holes.push_back(s.pts);
+            m_shapes[size_t(holeHost)].buildMesh(m_meshDiv);
+            std::printf("[kawr] hole cut into shape %d\n", holeHost);
+            std::fflush(stdout);
+        } else {
+            Shape sh;
+            sh.loop = s.pts;
+            sh.plane = m_plane;
+            sh.gap = m_thickness;
+            sh.buildMesh(m_meshDiv);  // fill the interior with a lattice
+            m_shapes.push_back(sh);
+            formed = true;
+        }
     } else {
         Stroke s = m_current;
         s.closed = false;
@@ -203,6 +244,31 @@ bool Sketch::endStroke() {
     }
     m_current.pts.clear();
     return formed;
+}
+
+bool Sketch::undo() {
+    if (m_undo.empty()) return false;
+    State s = std::move(m_undo.back());
+    m_undo.pop_back();
+    m_strokes  = std::move(s.strokes);
+    m_shapes   = std::move(s.shapes);
+    m_openings = std::move(s.openings);
+    m_current.pts.clear();
+    m_drawing = false;
+    return true;
+}
+
+bool Sketch::toggleOpening(const Vec3& p, double radius) {
+    pushUndo();
+    const size_t before = m_openings.count();
+    const bool added = m_openings.toggle(p, radius, m_plane, m_shapes);
+    if (m_openings.count() == before) m_undo.pop_back();  // rejected
+    return added;
+}
+
+void Sketch::pushUndo() {
+    if (m_undo.size() >= UNDO_MAX) m_undo.erase(m_undo.begin());
+    m_undo.push_back({m_strokes, m_shapes, m_openings});
 }
 
 void Sketch::subdivide(bool finer) {
@@ -224,14 +290,19 @@ void Sketch::changeThickness(double factor) {
     if (t < THICK_MIN) t = THICK_MIN;
     if (t > THICK_MAX) t = THICK_MAX;
     m_thickness = t;
-    // The back panel is applied live at draw time (verts + offset), so just
-    // updating each shape's offset is enough — no mesh rebuild.
-    Vec3 off(0.0, -m_thickness, 0.0);
-    for (Shape& sh : m_shapes) sh.offset = off;
+    // The panels are offset live at draw time (verts ± gap/2), so just
+    // updating each shape's gap is enough — no mesh rebuild.
+    for (Shape& sh : m_shapes) sh.gap = t;
 }
 
 void Sketch::clear() {
+    if (m_strokes.empty() && m_shapes.empty() && m_current.pts.empty()
+        && m_openings.count() == 0) {
+        return;
+    }
+    pushUndo();   // C is undoable too
     m_strokes.clear();
     m_shapes.clear();
     m_current.pts.clear();
+    m_openings.clear();
 }

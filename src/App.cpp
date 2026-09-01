@@ -71,6 +71,7 @@ void App::display() {
     for (const Stroke& s : m_sketch.strokes()) s.draw(false);
     if (m_sketch.drawing()) m_sketch.current().draw(true);
     for (const Shape& sh : m_sketch.shapes()) sh.draw();
+    if (m_openingMode) m_sketch.openings().draw(m_sketch.shapes());
     m_particles.draw();
 
     drawOverlay();
@@ -79,40 +80,51 @@ void App::display() {
 }
 
 void App::drawGrid() const {
+    // The grid rides the ACTIVE sketch plane so it always shows where
+    // strokes will land (ground in top view, vertical in front view).
+    const SketchPlane& pl = m_sketch.plane();
     const double step = m_sketch.gridStep();
-    const float ext = float(GRID_EXTENT);
+    const double ext = GRID_EXTENT;
     int n = int(std::floor(GRID_EXTENT / step));
+    auto line = [&](const Vec3& a, const Vec3& b) {
+        Vec3 wa = pl.toWorld(a), wb = pl.toWorld(b);
+        glVertex3f(float(wa.x), float(wa.y), float(wa.z));
+        glVertex3f(float(wb.x), float(wb.y), float(wb.z));
+    };
     glLineWidth(1.0f);
     glBegin(GL_LINES);
     for (int i = -n; i <= n; ++i) {
         if (i == 0) continue;
-        float c = float(i * step);
+        double c = i * step;
         glColor3f(0.20f, 0.22f, 0.28f);
-        glVertex3f(c, 0, -ext); glVertex3f(c, 0, ext);
-        glVertex3f(-ext, 0, c); glVertex3f(ext, 0, c);
+        line(Vec3(c, 0, -ext), Vec3(c, 0, ext));
+        line(Vec3(-ext, 0, c), Vec3(ext, 0, c));
     }
     glColor3f(0.55f, 0.25f, 0.30f);
-    glVertex3f(-ext, 0, 0); glVertex3f(ext, 0, 0);
+    line(Vec3(-ext, 0, 0), Vec3(ext, 0, 0));
     glColor3f(0.25f, 0.35f, 0.55f);
-    glVertex3f(0, 0, -ext); glVertex3f(0, 0, ext);
+    line(Vec3(0, 0, -ext), Vec3(0, 0, ext));
     glEnd();
 }
 
 void App::drawSnapMarker() const {
     if (!m_hoverValid) return;
-    float r = float(m_sketch.gridStep()) * (m_hoverWeld ? 0.28f : 0.18f);
-    float y = float(m_hover.y) + 0.02f;
-    float x = float(m_hover.x), z = float(m_hover.z);
+    const SketchPlane& pl = m_sketch.plane();
+    const Vec3 lift = pl.normal() * 0.02;
+    double r = m_sketch.gridStep() * (m_hoverWeld ? 0.28 : 0.18);
     glLineWidth(m_hoverWeld ? 2.5f : 1.5f);
     if (m_hoverWeld)
         glColor3f(1.0f, 0.45f, 0.75f);  // weld target
     else
         glColor3f(0.55f, 0.85f, 0.95f);  // plain grid snap
     glBegin(GL_LINE_LOOP);
-    glVertex3f(x - r, y, z);
-    glVertex3f(x, y, z - r);
-    glVertex3f(x + r, y, z);
-    glVertex3f(x, y, z + r);
+    const Vec3 corners[4] = {
+        m_hover + Vec3(-r, 0, 0), m_hover + Vec3(0, 0, -r),
+        m_hover + Vec3(r, 0, 0), m_hover + Vec3(0, 0, r)};
+    for (const Vec3& c : corners) {
+        Vec3 w = pl.toWorld(c) + lift;
+        glVertex3f(float(w.x), float(w.y), float(w.z));
+    }
     glEnd();
 }
 
@@ -133,22 +145,41 @@ void App::drawOverlay() const {
 
     glColor3f(0.75f, 0.78f, 0.85f);
     drawText(14, m_winH - 22,
-             "L-drag: draw   R-drag: orbit   Scroll: grid   +/-: zoom",
+             m_openingMode
+                 ? "L-click: toggle opening   R-drag: orbit   O: done"
+                 : "L-drag: draw   R-drag: orbit   Scroll: grid   +/-: zoom",
              GLUT_BITMAP_9_BY_15);
     drawText(14, m_winH - 40,
-             "[ ]: subdiv   , .: gap   S: snap   E: export   C: clear   Esc: quit",
+             "1-4: front/right/left/top   ; ': shift plane   Z: undo   "
+             "[ ]: subdiv   , .: gap   S: snap   O: openings   "
+             "E: export   C: clear   Esc: quit",
              GLUT_BITMAP_9_BY_15);
+    if (m_camera.incidence(m_sketch.plane()) < MIN_DRAW_INCIDENCE) {
+        glColor3f(1.0f, 0.75f, 0.40f);
+        drawText(14, m_winH - 58,
+                 "view too shallow for this plane — press its view key "
+                 "(1-4) to draw",
+                 GLUT_BITMAP_9_BY_15);
+    }
 
     char grid[32], gap[32];
     std::snprintf(grid, sizeof(grid), "%.2f", m_sketch.gridStep());
     std::snprintf(gap, sizeof(gap), "%.2f", m_sketch.thickness());
-    std::string status = std::string("snap: ") +
+    char planeOff[32];
+    std::snprintf(planeOff, sizeof(planeOff), "%+.2f",
+                  m_sketch.plane().offset);
+    std::string status = std::string("plane: ") +
+                         m_sketch.plane().name() + " @ " + planeOff +
+                         "   snap: " +
                          (m_sketch.snapEnabled() ? "on" : "off") +
                          "   grid: " + grid +
                          "   subdiv: " + std::to_string(m_sketch.subdiv()) +
                          "   gap: " + gap +
                          "   shapes: " +
-                         std::to_string(m_sketch.shapes().size());
+                         std::to_string(m_sketch.shapes().size()) +
+                         "   openings: " +
+                         std::to_string(m_sketch.openings().count());
+    if (m_openingMode) status += "   [OPENING MODE]";
     glColor3f(LAVENDER[0], LAVENDER[1], LAVENDER[2]);
     drawText(14, 16, status, GLUT_BITMAP_9_BY_15);
 
@@ -170,12 +201,12 @@ void App::reshape(int w, int h) {
 
 void App::updateHover(int x, int y) {
     Vec3 p;
-    if (!m_camera.screenToGround(x, y, p)) {
+    if (!m_camera.screenToPlane(x, y, m_sketch.plane(), p)) {
         m_hoverValid = false;
         return;
     }
     bool weld = false;
-    m_hover = m_sketch.snapPoint(p, &weld);
+    m_hover = m_sketch.snapPoint(p, &weld);   // plane-local
     m_hoverWeld = weld;
     m_hoverValid = (m_sketch.snapEnabled() || weld);
 }
@@ -201,10 +232,25 @@ void App::mouse(int button, int state, int x, int y) {
         m_lastY = y;
 
         if (button == GLUT_LEFT_BUTTON) {
-            m_sketch.startStroke();
-            Vec3 p;
-            if (m_camera.screenToGround(x, y, p)) m_sketch.addSample(p);
-            updateHover(x, y);
+            if (m_camera.incidence(m_sketch.plane())
+                < MIN_DRAW_INCIDENCE) {
+                // Too glancing for the active plane (drawOverlay shows
+                // the hint) — a shallow pick ray would smear strokes.
+            } else if (m_openingMode) {
+                // Toggle an opening mark at the raw plane point (not
+                // snapped — the mark must land ON the boundary edges).
+                Vec3 p;
+                if (m_camera.screenToPlane(x, y, m_sketch.plane(), p)) {
+                    m_sketch.toggleOpening(
+                        p, m_sketch.gridStep() * 0.45);
+                }
+            } else {
+                m_sketch.startStroke();
+                Vec3 p;
+                if (m_camera.screenToPlane(x, y, m_sketch.plane(), p))
+                    m_sketch.addSample(p);
+                updateHover(x, y);
+            }
         }
     } else if (state == GLUT_UP) {
         if (button == GLUT_LEFT_BUTTON && m_sketch.drawing()) {
@@ -219,7 +265,7 @@ void App::mouse(int button, int state, int x, int y) {
 void App::motion(int x, int y) {
     if (m_mouseButton == GLUT_LEFT_BUTTON && m_sketch.drawing()) {
         Vec3 p;
-        if (m_camera.screenToGround(x, y, p)) {
+        if (m_camera.screenToPlane(x, y, m_sketch.plane(), p)) {
             m_sketch.addSample(p);
             updateHover(x, y);
         }
@@ -252,6 +298,51 @@ void App::keyboard(unsigned char key, int, int) {
         case 'S':
             m_sketch.toggleSnap();
             break;
+        case 'o':
+        case 'O':
+            m_openingMode = !m_openingMode;
+            break;
+        // Canonical views (zoom kept) — each also selects the matching
+        // sketch plane. Re-picking the same axis keeps your shifted
+        // offset; switching axes starts that plane at the origin.
+        case '1':
+            m_camera.setView(0.0, 0.25);
+            m_sketch.setPlane({SketchPlane::Axis::Z,
+                               m_sketch.plane().axis == SketchPlane::Axis::Z
+                                   ? m_sketch.plane().offset : 0.0});
+            break;
+        case '2':
+            m_camera.setView(1.5708, 0.25);
+            m_sketch.setPlane({SketchPlane::Axis::X,
+                               m_sketch.plane().axis == SketchPlane::Axis::X
+                                   ? m_sketch.plane().offset : 0.0});
+            break;
+        case '3':
+            m_camera.setView(-1.5708, 0.25);
+            m_sketch.setPlane({SketchPlane::Axis::X,
+                               m_sketch.plane().axis == SketchPlane::Axis::X
+                                   ? m_sketch.plane().offset : 0.0});
+            break;
+        case '4':
+            m_camera.setView(0.0, 1.45);
+            m_sketch.setPlane({SketchPlane::Axis::Y,
+                               m_sketch.plane().axis == SketchPlane::Axis::Y
+                                   ? m_sketch.plane().offset : 0.0});
+            break;
+        // Slide the active plane along its normal, one grid step.
+        case ';':
+        case ':':
+            m_sketch.shiftPlane(-m_sketch.gridStep());
+            break;
+        case '\'':
+        case '"':
+            m_sketch.shiftPlane(+m_sketch.gridStep());
+            break;
+        case 26:  // Ctrl+Z
+        case 'z':
+        case 'Z':
+            m_sketch.undo();
+            break;
         case ']':
         case '}':
             m_sketch.subdivide(true);  // finer mesh
@@ -278,14 +369,28 @@ void App::keyboard(unsigned char key, int, int) {
             break;
         case 'e':
         case 'E': {
-            ExportStats st = exportGlb(m_sketch.shapes(), "kawr_export.glb");
-            if (st.ok)
-                std::printf("[kawr] exported %d panels, %d verts, %d tris "
-                            "-> kawr_export.glb\n",
-                            st.panels, st.verts, st.quads * 2);
-            else
+            ExportStats st = exportGlb(m_sketch.shapes(),
+                                       m_sketch.openings(),
+                                       "kawr_export.glb");
+            if (st.ok) {
+                std::printf("[kawr] exported %d panels, %d verts, %d tris, "
+                            "%d seam runs -> kawr_export.glb\n",
+                            st.panels, st.verts, st.quads * 2, st.seams);
+                for (const PanelStat& p : st.perPanel) {
+                    if (p.sketchVerts > 0) {
+                        std::printf("[kawr]   %s: %d verts, %d tris "
+                                    "(capped from %d for export)\n",
+                                    p.name.c_str(), p.verts, p.tris,
+                                    p.sketchVerts);
+                    } else {
+                        std::printf("[kawr]   %s: %d verts, %d tris\n",
+                                    p.name.c_str(), p.verts, p.tris);
+                    }
+                }
+            } else {
                 std::printf("[kawr] export failed (could not open "
                             "kawr_export.glb)\n");
+            }
             std::fflush(stdout);
             break;
         }

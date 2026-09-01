@@ -39,12 +39,17 @@ void ParticleSystem::spawnFromShape(const Shape& sh) {
             double u = d / segLen;
             Vec3 p = a + (b - a) * u;
 
-            Vec3 outward = Vec3(p.x - c.x, 0, p.z - c.z).normalized();
+            // Loop points are plane-local — burst in world space, flung
+            // outward within the plane plus a kick along its normal.
+            Vec3 outward = sh.plane.toWorld(
+                               Vec3(p.x - c.x, 0, p.z - c.z).normalized())
+                         - sh.plane.toWorld(Vec3());
+            Vec3 n = sh.plane.normal();
             for (int k = 0; k < 2; ++k) {
                 Particle pt;
-                pt.pos = Vec3(p.x, 0.02, p.z);
+                pt.pos = sh.plane.toWorld(Vec3(p.x, 0, p.z)) + n * 0.02;
                 pt.vel = outward * randRange(1.0, 2.6) +
-                         Vec3(0, randRange(1.0, 2.4), 0) +
+                         n * randRange(1.0, 2.4) +
                          Vec3(randRange(-0.5, 0.5), 0, randRange(-0.5, 0.5));
                 pt.maxLife = randRange(0.5, 1.1);
                 pt.life = pt.maxLife;

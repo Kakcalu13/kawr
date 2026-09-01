@@ -3,12 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <set>
+#include <utility>
 
 #include "GL.h"
 
-// Even-odd point-in-polygon test on the XZ plane. `poly` may be closed
-// (last == first); degenerate edges don't affect the crossing count.
-static bool pointInPolyXZ(const std::vector<Vec3>& poly, double x, double z) {
+bool pointInPolyXZ(const std::vector<Vec3>& poly, double x, double z) {
     bool in = false;
     int n = int(poly.size());
     for (int i = 0, j = n - 1; i < n; j = i++) {
@@ -21,9 +22,56 @@ static bool pointInPolyXZ(const std::vector<Vec3>& poly, double x, double z) {
     return in;
 }
 
+// Boundary edges (used by exactly one quad) walked into ordered closed
+// loops. Ordered containers throughout so the result — and therefore the
+// exported vertex chains — is deterministic for a given lattice.
+static std::vector<std::vector<int>> traceBoundary(
+    const std::vector<int>& quadIdx) {
+    auto key = [](int a, int b) {
+        return a < b ? std::make_pair(a, b) : std::make_pair(b, a);
+    };
+    std::map<std::pair<int, int>, int> count;
+    for (size_t q = 0; q + 4 <= quadIdx.size(); q += 4)
+        for (int k = 0; k < 4; ++k)
+            ++count[key(quadIdx[q + k], quadIdx[q + (k + 1) % 4])];
+
+    std::map<int, std::vector<int>> adj;
+    std::set<std::pair<int, int>> unused;
+    for (const auto& [e, c] : count) {
+        if (c != 1) continue;
+        adj[e.first].push_back(e.second);
+        adj[e.second].push_back(e.first);
+        unused.insert(e);
+    }
+
+    std::vector<std::vector<int>> loops;
+    while (!unused.empty()) {
+        auto e0 = *unused.begin();
+        unused.erase(unused.begin());
+        std::vector<int> lp = {e0.first, e0.second};
+        int prev = e0.first, cur = e0.second;
+        while (true) {
+            int next = -1;
+            for (int nb : adj[cur]) {
+                if (nb == prev) continue;
+                if (unused.count(key(cur, nb))) { next = nb; break; }
+            }
+            if (next < 0) break;
+            unused.erase(key(cur, next));
+            if (next == lp.front()) break;  // loop closed
+            lp.push_back(next);
+            prev = cur;
+            cur = next;
+        }
+        if (lp.size() >= 3) loops.push_back(std::move(lp));
+    }
+    return loops;
+}
+
 void Shape::buildMesh(int divisions) {
     meshVerts.clear();
     quadIdx.clear();
+    boundaryLoops.clear();
     if (loop.size() < 3) return;
 
     double minx = loop[0].x, maxx = loop[0].x;
@@ -48,6 +96,14 @@ void Shape::buildMesh(int divisions) {
             double x = minx + i * cell;
             double z = minz + j * cell;
             if (pointInPolyXZ(loop, x, z)) {
+                bool inHole = false;
+                for (const std::vector<Vec3>& h : holes) {
+                    if (pointInPolyXZ(h, x, z)) {
+                        inHole = true;
+                        break;
+                    }
+                }
+                if (inHole) continue;
                 idx[j * nx + i] = int(meshVerts.size());
                 meshVerts.push_back(Vec3(x, 0.0, z));
             }
@@ -66,16 +122,19 @@ void Shape::buildMesh(int divisions) {
             }
         }
     }
+    boundaryLoops = traceBoundary(quadIdx);
 }
 
 void Stroke::draw(bool inProgress) const {
+    const Vec3 lift = plane.normal() * 0.01;
     if (pts.size() < 2) {
         // Lone starting dot so the click reads as registered.
         if (pts.size() == 1) {
             glPointSize(6.0f);
             glColor3f(1.0f, 0.95f, 0.6f);
             glBegin(GL_POINTS);
-            glVertex3f(float(pts[0].x), float(pts[0].y) + 0.01f, float(pts[0].z));
+            Vec3 w = plane.toWorld(pts[0]) + lift;
+            glVertex3f(float(w.x), float(w.y), float(w.z));
             glEnd();
         }
         return;
@@ -84,8 +143,10 @@ void Stroke::draw(bool inProgress) const {
     glLineWidth(inProgress ? 2.5f : 2.0f);
     glColor3f(1.0f, 0.93f, 0.55f);  // warm yellow while open
     glBegin(GL_LINE_STRIP);
-    for (const Vec3& p : pts)
-        glVertex3f(float(p.x), float(p.y) + 0.01f, float(p.z));
+    for (const Vec3& p : pts) {
+        Vec3 w = plane.toWorld(p) + lift;
+        glVertex3f(float(w.x), float(w.y), float(w.z));
+    }
     glEnd();
 }
 
@@ -101,24 +162,30 @@ void Shape::draw() const {
     size_t n = f.size();
     if (n < 3) return;
 
+    const Vec3 nrm = plane.normal();
+    const Vec3 fo = frontOffset();
+    const Vec3 bo = backOffset();
+    // Emit a plane-local point at ±gap/2 (off) with a small anti-z-fight
+    // lift along the plane normal.
+    auto emit = [&](const Vec3& local, const Vec3& off, double lift) {
+        Vec3 w = plane.toWorld(local) + off + nrm * lift;
+        glVertex3f(float(w.x), float(w.y), float(w.z));
+    };
+
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);  // translucent: test depth but don't write it
 
     glColor4f(LAVENDER[0], LAVENDER[1], LAVENDER[2], 0.20f);
     if (!quadIdx.empty()) {
-        // Lattice fill: front face, then back face (verts + offset).
+        // Lattice fill: front face, then back face (±gap/2).
         glBegin(GL_QUADS);
         for (size_t q = 0; q + 4 <= quadIdx.size(); q += 4)
-            for (int k = 0; k < 4; ++k) {
-                const Vec3& v = meshVerts[quadIdx[q + k]];
-                glVertex3f(float(v.x), float(v.y) + 0.005f, float(v.z));
-            }
+            for (int k = 0; k < 4; ++k)
+                emit(meshVerts[quadIdx[q + k]], fo, 0.005);
         for (size_t q = 0; q + 4 <= quadIdx.size(); q += 4)
-            for (int k = 0; k < 4; ++k) {
-                Vec3 v = meshVerts[quadIdx[q + k]] + offset;
-                glVertex3f(float(v.x), float(v.y) + 0.005f, float(v.z));
-            }
+            for (int k = 0; k < 4; ++k)
+                emit(meshVerts[quadIdx[q + k]], bo, -0.005);
         glEnd();
 
         // Faint lattice wireframe so it reads as a mesh.
@@ -127,27 +194,19 @@ void Shape::draw() const {
         glBegin(GL_LINES);
         for (size_t q = 0; q + 4 <= quadIdx.size(); q += 4)
             for (int k = 0; k < 4; ++k) {
-                const Vec3& v0 = meshVerts[quadIdx[q + k]];
-                const Vec3& v1 = meshVerts[quadIdx[q + (k + 1) % 4]];
-                glVertex3f(float(v0.x), float(v0.y) + 0.006f, float(v0.z));
-                glVertex3f(float(v1.x), float(v1.y) + 0.006f, float(v1.z));
+                emit(meshVerts[quadIdx[q + k]], fo, 0.006);
+                emit(meshVerts[quadIdx[q + (k + 1) % 4]], fo, 0.006);
             }
         glEnd();
     } else {
         // Fallback for tiny/degenerate shapes with no interior cells.
-        Vec3 cf = centroid();
-        Vec3 cb = cf + offset;
         glBegin(GL_TRIANGLE_FAN);
-        glVertex3f(float(cf.x), float(cf.y) + 0.005f, float(cf.z));
-        for (const Vec3& p : f)
-            glVertex3f(float(p.x), float(p.y) + 0.005f, float(p.z));
+        emit(centroid(), fo, 0.005);
+        for (const Vec3& p : f) emit(p, fo, 0.005);
         glEnd();
         glBegin(GL_TRIANGLE_FAN);
-        glVertex3f(float(cb.x), float(cb.y) + 0.005f, float(cb.z));
-        for (const Vec3& p : f) {
-            Vec3 b = p + offset;
-            glVertex3f(float(b.x), float(b.y) + 0.005f, float(b.z));
-        }
+        emit(centroid(), bo, -0.005);
+        for (const Vec3& p : f) emit(p, bo, -0.005);
         glEnd();
     }
 
@@ -155,12 +214,10 @@ void Shape::draw() const {
     glColor4f(LAVENDER[0], LAVENDER[1], LAVENDER[2], 0.34f);
     glBegin(GL_QUADS);
     for (size_t i = 0; i + 1 < n; ++i) {
-        Vec3 a = f[i], b = f[i + 1];
-        Vec3 a2 = a + offset, b2 = b + offset;
-        glVertex3f(float(a.x), float(a.y), float(a.z));
-        glVertex3f(float(b.x), float(b.y), float(b.z));
-        glVertex3f(float(b2.x), float(b2.y), float(b2.z));
-        glVertex3f(float(a2.x), float(a2.y), float(a2.z));
+        emit(f[i], fo, 0.0);
+        emit(f[i + 1], fo, 0.0);
+        emit(f[i + 1], bo, 0.0);
+        emit(f[i], bo, 0.0);
     }
     glEnd();
 
@@ -171,25 +228,30 @@ void Shape::draw() const {
     glLineWidth(3.0f);
     glColor3f(LAVENDER[0], LAVENDER[1], LAVENDER[2]);
     glBegin(GL_LINE_STRIP);
-    for (const Vec3& p : f)
-        glVertex3f(float(p.x), float(p.y) + 0.01f, float(p.z));
+    for (const Vec3& p : f) emit(p, fo, 0.01);
     glEnd();
     glBegin(GL_LINE_STRIP);
-    for (const Vec3& p : f) {
-        Vec3 b = p + offset;
-        glVertex3f(float(b.x), float(b.y) + 0.01f, float(b.z));
-    }
+    for (const Vec3& p : f) emit(p, bo, -0.01);
     glEnd();
 
-    // Vertical seams linking each pair of corresponding vertices.
+    // Hole rims, front and back.
+    glLineWidth(2.0f);
+    for (const std::vector<Vec3>& h : holes) {
+        glBegin(GL_LINE_STRIP);
+        for (const Vec3& p : h) emit(p, fo, 0.01);
+        glEnd();
+        glBegin(GL_LINE_STRIP);
+        for (const Vec3& p : h) emit(p, bo, -0.01);
+        glEnd();
+    }
+
+    // Cross-gap seams linking each pair of corresponding vertices.
     glLineWidth(1.2f);
     glColor3f(LAVENDER[0] * 0.75f, LAVENDER[1] * 0.75f, LAVENDER[2] * 0.85f);
     glBegin(GL_LINES);
     for (size_t i = 0; i + 1 < n; ++i) {
-        Vec3 a = f[i];
-        Vec3 b = a + offset;
-        glVertex3f(float(a.x), float(a.y) + 0.01f, float(a.z));
-        glVertex3f(float(b.x), float(b.y) + 0.01f, float(b.z));
+        emit(f[i], fo, 0.01);
+        emit(f[i], bo, -0.01);
     }
     glEnd();
 }

@@ -8,6 +8,7 @@ add_executable(kawr
     src/main.cpp
     src/App.cpp
     src/Camera.cpp
+    src/Openings.cpp
     src/Shape.cpp
     src/Sketch.cpp
     src/ParticleSystem.cpp

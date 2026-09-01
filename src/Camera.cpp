@@ -28,7 +28,8 @@ void Camera::apply(int winW, int winH) {
     glGetIntegerv(GL_VIEWPORT, m_view);
 }
 
-bool Camera::screenToGround(int sx, int sy, Vec3& out) const {
+bool Camera::screenToPlane(int sx, int sy, const SketchPlane& plane,
+                           Vec3& out) const {
     GLdouble nx, ny, nz, fx, fy, fz;
     double winX = double(sx);
     double winY = double(m_view[3]) - double(sy);  // GL origin is bottom-left
@@ -40,12 +41,21 @@ bool Camera::screenToGround(int sx, int sy, Vec3& out) const {
 
     Vec3 p0(nx, ny, nz), p1(fx, fy, fz);
     Vec3 d = p1 - p0;
-    if (std::fabs(d.y) < 1e-9) return false;
+    const Vec3 n = plane.normal();
+    const double denom = d.x * n.x + d.y * n.y + d.z * n.z;
+    if (std::fabs(denom) < 1e-9) return false;
 
-    double t = -p0.y / d.y;
+    const double along = p0.x * n.x + p0.y * n.y + p0.z * n.z;
+    const double t = (plane.offset - along) / denom;
     if (t < 0) return false;
-    out = p0 + d * t;
+    out = plane.toLocal(p0 + d * t);
     return true;
+}
+
+double Camera::incidence(const SketchPlane& plane) const {
+    const Vec3 dir = eye().normalized();  // origin→eye; sign irrelevant
+    const Vec3 n = plane.normal();
+    return std::fabs(dir.x * n.x + dir.y * n.y + dir.z * n.z);
 }
 
 void Camera::orbit(double dxPixels, double dyPixels) {
@@ -54,6 +64,12 @@ void Camera::orbit(double dxPixels, double dyPixels) {
     const double lim = 1.45;
     if (m_pitch > lim) m_pitch = lim;
     if (m_pitch < -lim) m_pitch = -lim;
+}
+
+void Camera::setView(double yaw, double pitch) {
+    m_yaw = yaw;
+    const double lim = 1.45;
+    m_pitch = (pitch > lim) ? lim : (pitch < -lim) ? -lim : pitch;
 }
 
 void Camera::zoomBy(double factor) {
