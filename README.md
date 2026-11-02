@@ -6,3 +6,4 @@ This project focuses on creating your own clothes. The goal of this is to simpli
 2) Able to make hollow inside the cloth
 3) Designed blueprint only
 4) Designed 3D from blueprint
+5) Design blueprint from 3D
