@@ -7,3 +7,4 @@ This project focuses on creating your own clothes. The goal of this is to simpli
 3) Designed blueprint only
 4) Designed 3D from blueprint
 5) Design blueprint from 3D
+6) 
